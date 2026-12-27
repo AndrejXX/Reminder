@@ -1,0 +1,111 @@
+name: Build Reminder APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Prepare source (auto-extract newest ZIP if present)
+        id: prep
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIP_FILE=""
+          LATEST_TS=-1
+          shopt -s nullglob
+          for f in *.zip; do
+            TS=$(git log -1 --format=%ct -- "$f" 2>/dev/null || stat -c %Y "$f")
+            TS=${TS:-0}
+            if [ "$TS" -ge "$LATEST_TS" ]; then
+              LATEST_TS="$TS"
+              ZIP_FILE="$f"
+            fi
+          done
+          shopt -u nullglob
+
+          if [ -n "$ZIP_FILE" ]; then
+            echo "Pronađen ZIP paket: $ZIP_FILE"
+            rm -rf _build_src
+            mkdir -p _build_src
+            unzip -oq "$ZIP_FILE" -d _build_src
+
+            if [ -f "_build_src/settings.gradle.kts" ]; then
+              SRC_DIR="_build_src"
+            else
+              NESTED=$(find _build_src -maxdepth 2 -name "settings.gradle.kts" | head -n 1 || true)
+              if [ -n "$NESTED" ]; then
+                SRC_DIR="$(dirname "$NESTED")"
+              else
+                echo "ERROR: settings.gradle.kts nije pronađen u $ZIP_FILE" >&2
+                exit 1
+              fi
+            fi
+          else
+            echo "Nema ZIP paketa u rootu — koristim izravno datoteke iz repozitorija."
+            SRC_DIR="."
+          fi
+
+          echo "BUILD_DIR=$SRC_DIR" >> "$GITHUB_ENV"
+          echo "build_dir=$SRC_DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Build signed release APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$BUILD_DIR"
+          chmod +x scripts/ci-build.sh
+          ./scripts/ci-build.sh
+
+          APK_FILE=$(ls dist/Reminder-v*-release.apk | head -n 1)
+          APK_NAME=$(basename "$APK_FILE")
+          VERSION_TAG=$(echo "$APK_NAME" | sed -E 's/^Reminder-(v[0-9.]+-b[0-9]+)-release\.apk$/\1/')
+          echo "APK_PATH=$BUILD_DIR/$APK_FILE" >> "$GITHUB_ENV"
+          echo "APK_NAME=$APK_NAME" >> "$GITHUB_ENV"
+          echo "VERSION_TAG=$VERSION_TAG" >> "$GITHUB_ENV"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.APK_NAME }}
+          path: ${{ env.APK_PATH }}
+          if-no-files-found: error
+
+      - name: Publish GitHub Release with direct APK download
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${VERSION_TAG:-v1.0.0}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK_PATH" --clobber
+          else
+            gh release create "$TAG" "$APK_PATH" \
+              --title "Reminder $TAG" \
+              --notes "Automatski potpisan release APK ($APK_NAME)."
+          fi
